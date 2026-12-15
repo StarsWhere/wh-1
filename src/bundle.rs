@@ -1,0 +1,239 @@
+use crate::schema::*;
+use anyhow::{Context, Result, ensure};
+use std::{collections::BTreeSet, io::Read, path::Path};
+use wasmparser::{Encoding, Parser, Payload, TypeRef};
+
+pub struct Bundle {
+    pub manifest: Manifest,
+    pub sha256: String,
+    pub images: Vec<Vec<u8>>,
+    pub imports: Vec<BTreeSet<String>>,
+}
+fn imports(data: &[u8]) -> Result<BTreeSet<String>> {
+    let mut imports = BTreeSet::new();
+    for p in Parser::new(0).parse_all(data) {
+        match p? {
+            Payload::Version { encoding, .. } => {
+                ensure!(encoding == Encoding::Module, "expected core Wasm")
+            }
+            Payload::ImportSection(section) => {
+                for imp in section.into_imports() {
+                    let i = imp?;
+                    ensure!(
+                        matches!(i.ty, TypeRef::Func(_)),
+                        "only function imports supported"
+                    );
+                    imports.insert(i.module.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(imports)
+}
+
+fn entry(e: tar::Entry<'_, &[u8]>, path: &str, max: usize) -> Result<Vec<u8>> {
+    ensure!(
+        e.header().entry_type().is_file()
+            && e.path_bytes().as_ref() == path.as_bytes()
+            && e.size() <= max as u64,
+        "expected regular file {path}"
+    );
+    let size = e.size() as usize;
+    let mut out = Vec::new();
+    e.take(max as u64 + 1).read_to_end(&mut out)?;
+    ensure!(out.len() == size, "truncated entry");
+    Ok(out)
+}
+impl Bundle {
+    pub fn parse(data: &[u8], handoff: Option<&Handoff>) -> Result<Self> {
+        ensure!(
+            data.len() <= MAX_ARCHIVE && data.len() % 512 == 0 && data.ends_with(&[0; 1024]),
+            "invalid tar framing"
+        );
+        let sha256 = hash(data);
+        if let Some(h) = handoff {
+            ensure!(
+                h.trace.bundle_digest == format!("sha256:{sha256}"),
+                "release tar digest mismatch"
+            );
+        }
+        let mut archive = tar::Archive::new(data);
+        let mut entries = archive.entries()?.raw(true);
+        let first = entries.next().context("empty tar")??;
+        let manifest: Manifest =
+            serde_json::from_slice(&entry(first, "manifest.json", 1024 * 1024)?)?;
+        manifest.validate()?;
+        if let Some(h) = handoff {
+            manifest.bind(h)?;
+        }
+        let mut images = Vec::new();
+        let mut graph = Vec::new();
+        let mut end = 0;
+        for m in &manifest.files {
+            let item = entries.next().context("missing module")??;
+            end = item.raw_file_position() as usize + m.bytes.next_multiple_of(512);
+            let bytes = entry(item, &m.path, m.bytes)?;
+            ensure!(
+                bytes.len() == m.bytes && hash(&bytes) == m.sha256,
+                "module digest mismatch: {}",
+                m.name
+            );
+            let required = imports(&bytes).with_context(|| format!("parse module {}", m.name))?;
+            graph.push(required);
+            images.push(bytes);
+        }
+        ensure!(
+            entries.next().is_none()
+                && end + 1024 <= data.len()
+                && data[end..].iter().all(|&b| b == 0),
+            "extra tar data"
+        );
+        Ok(Self {
+            manifest,
+            sha256,
+            images,
+            imports: graph,
+        })
+    }
+    pub fn describe(&self) {
+        println!(
+            "Release {}  sha256:{}",
+            self.manifest.release_id, self.sha256
+        );
+        for (m, deps) in self.manifest.files.iter().zip(&self.imports) {
+            println!(
+                "{} {} ({} bytes) imports {:?}",
+                m.role, m.name, m.bytes, deps
+            );
+        }
+    }
+    // The initial deployment profile admits only closed, zero-host-permission graphs.
+    // Dependency order is the signed preload order, not alphabetical order.
+    pub fn plan(&self) -> Result<String> {
+        let files = &self.manifest.files;
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![0];
+        while let Some(index) = stack.pop() {
+            if !visited.insert(index) {
+                continue;
+            }
+            for name in &self.imports[index] {
+                let idx = files
+                    .iter()
+                    .position(|m| &m.name == name)
+                    .context("unresolved import or unsupported host permission")?;
+                ensure!(
+                    idx > 0 && (index == 0 || idx < index),
+                    "invalid preload order or cyclic dependency"
+                );
+                stack.push(idx);
+            }
+        }
+        ensure!(
+            visited.len() == files.len(),
+            "archive contains unused libraries"
+        );
+        let mut xml = String::from("<deployment id=\"wh\">");
+        for (i, m) in files.iter().enumerate() {
+            let id = m
+                .signed_module_id
+                .as_ref()
+                .context("signed module ID required")?;
+            let attr = format!(
+                r#"module="{i}.wasm" module-id="{id}" sha256="{}" policy="checks.policy" vm-policy="vm.policy""#,
+                m.sha256
+            );
+            if i == 0 {
+                xml += &format!(
+                    r#"<vm {attr} id="guest" memory-bytes="268435456" pids="8" start-on-boot="false" restart-on-crash="false">"#
+                );
+            } else {
+                xml += &format!(r#"<library {attr} namespace="{}">"#, m.name);
+            }
+            for dep in &self.imports[i] {
+                xml += &format!(r#"<requires module="{dep}"/>"#);
+            }
+            if i > 0 {
+                xml += "</library>";
+            }
+        }
+        xml += "</vm></deployment>";
+        Ok(xml)
+    }
+    pub fn stage(&self, dir: &Path, xml: &str) -> Result<()> {
+        for (i, b) in self.images.iter().enumerate() {
+            std::fs::write(dir.join(format!("{i}.wasm")), b)?;
+        }
+        std::fs::write(dir.join("deployment.xml"), xml)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain() -> Bundle {
+        let id = new_id().unwrap();
+        let files = ["main", "leaf", "calc"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Module {
+                name: name.to_string(),
+                path: format!("modules/{i}.wasm"),
+                role: if i == 0 { "main" } else { "preload" }.into(),
+                signed_module_id: Some(format!("example.{name}")),
+                resource_version_id: id.clone(),
+                resource_version_revision: 1,
+                bytes: 8,
+                sha256: hash(b"module"),
+            })
+            .collect();
+        Bundle {
+            manifest: Manifest {
+                version: 1,
+                resource_id: id.clone(),
+                release_id: id,
+                files,
+            },
+            imports: vec![
+                BTreeSet::from(["calc".into()]),
+                BTreeSet::new(),
+                BTreeSet::from(["leaf".into()]),
+            ],
+            images: vec![],
+            sha256: hash(b"tar"),
+        }
+    }
+
+    #[test]
+    fn dependency_order_is_the_approved_order() {
+        let mut b = chain();
+        b.manifest.validate().unwrap();
+        let xml = b.plan().unwrap();
+        assert!(
+            xml.find(r#"namespace="leaf""#).unwrap() < xml.find(r#"namespace="calc""#).unwrap()
+        );
+        assert!(xml.contains(r#"<requires module="leaf"/>"#));
+        b.manifest.files.swap(1, 2);
+        b.imports.swap(1, 2);
+        assert!(b.plan().is_err());
+    }
+
+    #[test]
+    fn rejects_cycles_host_imports_unused_and_unsigned_modules() {
+        let mut b = chain();
+        b.imports[1].insert("calc".into());
+        assert!(b.plan().is_err());
+        let mut b = chain();
+        b.imports[1].insert("wasi_snapshot_preview1".into());
+        assert!(b.plan().is_err());
+        let mut b = chain();
+        b.imports[2].clear();
+        assert!(b.plan().is_err());
+        let mut b = chain();
+        b.manifest.files[1].signed_module_id = None;
+        assert!(b.plan().is_err());
+    }
+}

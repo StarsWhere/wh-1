@@ -1,0 +1,9 @@
+/.tmp/
+/target/
+*.pem
+*.key
+*.tar
+*.tar.gz
+target.json
+handoff*.json
+.env
