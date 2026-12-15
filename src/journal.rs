@@ -51,9 +51,10 @@ pub struct Journal<'a> {
     h: &'a Handoff,
     key: SigningKey,
     seq: usize,
+    decisions: &'a crate::permissions::Decisions,
 }
 impl<'a> Journal<'a> {
-    pub fn create(hub: &'a Hub, h: &'a Handoff) -> Result<Self> {
+    pub fn create(hub: &'a Hub, h: &'a Handoff, decisions:&'a crate::permissions::Decisions) -> Result<Self> {
         let key = hub.target.key()?;
         let dir = reserve(&hub.target.state_dir, h)?;
         Ok(Self {
@@ -61,7 +62,7 @@ impl<'a> Journal<'a> {
             hub,
             h,
             key,
-            seq: 0,
+            seq: 0, decisions,
         })
     }
     pub fn audit(&self) -> PathBuf {
@@ -84,7 +85,8 @@ impl<'a> Journal<'a> {
             } else {
                 "effective"
             };
-            event["plan"] = json!({"kind":kind,"compatibility":"compatible","permissions":[]});
+            let permissions=if kind=="proposed" { self.decisions.proposed() } else { self.decisions.effective() };
+            event["plan"] = json!({"kind":kind,"compatibility":"compatible","permissions":permissions});
         }
         let bytes = serde_json::to_vec(&Envelope::signed(&event, &self.key)?)?;
         save(&self.dir.join(format!("{sequence}.json")), &bytes)?;
@@ -106,7 +108,7 @@ pub fn sync(hub: &Hub, id: &str) -> Result<()> {
     uuid(id)?;
     let key = hub.target.key()?;
     let dir = hub.target.state_dir.join(id);
-    let h: Handoff = serde_json::from_slice(&read(&dir.join("handoff.json"), 65536)?)?;
+    let h: Handoff = serde_json::from_slice(&read(&dir.join("handoff.json"), 262144)?)?;
     hub.target.bind(&h)?;
     ensure!(h.trace.attempt_id == id, "journal attempt mismatch");
     let mut count = 0;

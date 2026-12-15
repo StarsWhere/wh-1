@@ -101,6 +101,8 @@ pub struct Handoff {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub isolated_development: Option<bool>,
     pub requires_local_approval: bool,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub permission_requests: Option<Vec<crate::permissions::Request>>,
 }
 impl Handoff {
     pub fn check(&self, now: OffsetDateTime) -> Result<()> {
@@ -133,6 +135,9 @@ impl Handoff {
             "invalid trace"
         );
         ensure!((1..=8).contains(&self.files.len()), "invalid file count");
+        let rows=self.permission_requests.as_deref().unwrap_or_default();
+        ensure!(rows.len()==self.files.len() && rows.iter().zip(&self.files).all(|(r,f)|r.matches(&f.name)),
+            "missing or incomplete per-module permission declarations");
         let start = OffsetDateTime::parse(&self.created_at, &Rfc3339)?;
         let end = OffsetDateTime::parse(&self.expires_at, &Rfc3339)?;
         ensure!(
@@ -232,6 +237,7 @@ pub(crate) mod tests {
                 "trace_id":"a".repeat(32)
             },
             "files":[{"role":"main", "name":"main", "sha256": hash(b"module")}],
+            "permissionRequests":[{"schema":"wros.module-permissions.v1","module":"main","interfaces":[]}],
             "createdAt":"2026-01-01T00:00:00Z", "expiresAt":"2026-01-01T00:10:00Z"
         }))
         .unwrap()

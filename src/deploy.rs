@@ -1,3 +1,4 @@
+use crate::permissions::Decisions;
 use crate::{bundle::Bundle, journal::Journal, network::Hub, schema::*, target::Target};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -27,9 +28,44 @@ fn command(t: &Target, dir: &Path, mode: &str) -> Command {
     c
 }
 
+fn signed_command(t: &Target, dir: &Path) -> Result<Command> {
+    let cfg=t.supervision()?;
+    let mut c=command(t,dir,"deploy");
+    c.arg("--require-signed")
+      .arg("--runtime-elf-signer").arg(&cfg.runtime_elf_signer.path)
+      .arg("--elf-verifier").arg(&cfg.elf_verifier.path)
+      .arg("--cgroup-parent").arg(&cfg.cgroup_parent);
+    Ok(c)
+}
+fn preview(t:&Target,dir:&Path)->Result<String> {
+    let cfg=t.supervision()?;
+    // The deployer's fingerprint-only mode does not verify native signatures.
+    let elf=Command::new(&cfg.elf_verifier.path).env_clear().current_dir(dir).stdin(Stdio::null())
+       .arg("--verify-elf-driver").arg("executable").arg(&t.runtime.path)
+       .arg(&cfg.runtime_elf_signer.path).status()?;
+    ensure!(elf.success(),"runtime ELF verification failed");
+    let output=signed_command(t,dir)?.arg("--print-approval").stderr(Stdio::inherit()).output()?;
+    ensure!(output.status.success(),"native deployment approval unavailable");
+    let report=String::from_utf8(output.stdout)?;
+    let mut approvals=report.lines().filter_map(|line|line.strip_prefix("APPROVAL wh="));
+    let digest=approvals.next().context("missing native approval")?;
+    ensure!(hex(digest,64) && approvals.next().is_none(),"invalid native approval");
+    print!("{report}");
+    Ok(digest.to_owned())
+}
+
 #[derive(Deserialize)]
 struct Audit {
+    schema: String,
     status: String,
+    stage: String,
+    approval_sha256:String,
+    supervised:bool,
+    require_signed:bool,
+    runtime_elf_verified:bool,
+    anti_ros1_ros2_bypass:bool,
+    cgroup: AuditCgroup,
+    drivers:Vec<serde_json::Value>,
     deployment_id: String,
     manifest_sha256: String,
     runtime_sha256: String,
@@ -37,6 +73,8 @@ struct Audit {
     security_warnings: Vec<serde_json::Value>,
     vms: Vec<Vm>,
 }
+#[derive(Deserialize)]
+struct AuditCgroup { memory_max:u64, memory_swap_max:u64 }
 #[derive(Deserialize)]
 struct Vm {
     id: String,
@@ -47,13 +85,16 @@ struct Vm {
     exit_code: i32,
     seccomp_enforced: bool,
 }
-fn audit(path: &Path, manifest: &str, b: &Bundle, target: &Target) -> Result<()> {
+fn audit(path: &Path, manifest: &str, approved:&str, b: &Bundle, runtime: &str, decisions:&Decisions) -> Result<()> {
     let a: Audit = serde_json::from_slice(&read(path, 1024 * 1024)?)?;
     ensure!(
-        a.status == "PASS"
+        a.schema=="wros-deploy/2" && a.status == "PASS" && a.stage=="complete"
+            && a.approval_sha256==approved && a.supervised && a.require_signed
+            && a.runtime_elf_verified && a.anti_ros1_ros2_bypass
+            && a.cgroup.memory_max>0 && a.cgroup.memory_swap_max==0 && a.drivers.is_empty()
             && a.deployment_id == "wh"
             && a.manifest_sha256 == manifest
-            && a.runtime_sha256 == target.runtime.sha256
+            && a.runtime_sha256 == runtime
             && a.deployer_attestation_enforced
             && a.security_warnings.is_empty(),
         "unexpected deployment audit"
@@ -65,7 +106,7 @@ fn audit(path: &Path, manifest: &str, b: &Bundle, target: &Target) -> Result<()>
         vm.id == "guest"
             && vm.wasm_sha256 == b.manifest.files[0].sha256
             && vm.libraries_count == b.images.len() - 1
-            && vm.permissions_count == 0
+            && vm.permissions_count == decisions.len()
             && vm.unassessed_count == 0
             && vm.exit_code == 0
             && vm.seccomp_enforced,
@@ -89,19 +130,23 @@ pub fn run(
         format!("sha256:{}", b.sha256) == h.trace.bundle_digest,
         "handoff digest mismatch"
     );
-    let xml = b.plan()?;
-    let pin = hash(xml.as_bytes());
-    if let Some(expected) = approval {
-        ensure!(expected == pin, "approval does not match deployment XML");
-    }
+    let cfg=t.supervision()?;
+    let decisions=Decisions::review(b,h,&cfg.allowed_wasi_operations)?;
+    let xml=b.xml(Some((cfg.uid,cfg.gid)))?;
+    let manifest=hash(xml.as_bytes());
     t.check()?;
+    // Native approval includes the paths. Use an exclusive, deterministic
+    // staging directory for plan/deploy of this exact attempt; never reuse it.
     let tmp = tempfile::Builder::new()
-        .prefix(".stage-")
+        .prefix(&format!(".stage-{}",h.trace.attempt_id))
+        .rand_bytes(0)
         .tempdir_in(&t.state_dir)?;
     let dir = tmp.path();
     std::fs::create_dir(dir.join("bundle"))?;
     b.stage(&dir.join("bundle"), &xml)?;
+    std::fs::write(dir.join("bundle/rights.xml"),decisions.xml())?;
     std::fs::create_dir(dir.join("scratch"))?;
+    std::fs::set_permissions(dir.join("scratch"),std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let status = command(t, dir, "verify")
         .status()
         .context("start wros-deployer verify")?;
@@ -111,7 +156,12 @@ pub fn run(
     );
     println!("Target {}  attempt {}", t.target_id, h.trace.attempt_id);
     b.describe();
-    println!("{xml}\nDeployment SHA256 {pin}");
+    println!("{xml}\n{}",decisions.xml());
+    let pin=preview(t,dir)?;
+    println!("Deployment SHA256 {pin}");
+    if let Some(expected)=approval {
+        ensure!(expected==pin,"approval does not match native execution inputs");
+    }
     if plan_only {
         return Ok(());
     }
@@ -128,7 +178,7 @@ pub fn run(
     }
     // Hub checks the canonical handoff, registered target key and policy before execution.
     h.check(OffsetDateTime::now_utc())?;
-    let mut log = Journal::create(hub, h)?;
+    let mut log = Journal::create(hub, h,&decisions)?;
     log.record("preparing", None)?;
     log.record("downloaded", None)?;
     let review = format!("sha256:{pin}");
@@ -139,7 +189,7 @@ pub fn run(
     let receipt = log.audit();
     let result = (|| -> Result<()> {
         h.check(OffsetDateTime::now_utc())?;
-        let status = command(t, dir, "deploy")
+        let status = signed_command(t, dir)?
             .arg("--confirm-manifest")
             .arg(format!("wh={pin}"))
             .arg("--audit-output")
@@ -151,7 +201,7 @@ pub fn run(
             "deployment failed; inspect {}",
             receipt.display()
         );
-        audit(&receipt, &pin, b, t)
+        audit(&receipt, &manifest, &pin, b, &t.runtime.sha256,&decisions)
     })();
     if let Err(e) = result {
         if let Err(post) = log.record("failed_needs_recovery", None) {

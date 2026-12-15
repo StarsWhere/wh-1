@@ -4,6 +4,7 @@ mod bundle;
 mod deploy;
 mod journal;
 mod network;
+mod permissions;
 mod schema;
 mod target;
 mod web;
@@ -58,7 +59,7 @@ enum Action {
     Deploy {
         #[command(flatten)]
         package: Package,
-        /// Approve this exact reviewed XML SHA256, otherwise prompt on a terminal.
+        /// Approve this exact reviewed deployment approval SHA256, otherwise prompt on a terminal.
         #[arg(long)]
         approve: Option<String>,
     },
@@ -81,7 +82,7 @@ struct Package {
 
 fn execute(p: Package, plan: bool, approval: Option<&str>) -> Result<()> {
     let t = Target::load(&p.target)?;
-    let h: Handoff = serde_json::from_slice(&read(&p.handoff, 65536)?)?;
+    let h: Handoff = serde_json::from_slice(&read(&p.handoff, 262144)?)?;
     h.check(time::OffsetDateTime::now_utc())?;
     t.bind(&h)?;
     let hub = Hub::new(&t)?.with_web(p.web);

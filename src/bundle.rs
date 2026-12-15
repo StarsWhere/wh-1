@@ -108,10 +108,16 @@ impl Bundle {
             );
         }
     }
-    // The initial deployment profile admits only closed, zero-host-permission graphs.
+    // Host imports must match declarations before the native plan is built.
     // Dependency order is the signed preload order, not alphabetical order.
     pub fn plan(&self) -> Result<String> {
+        self.xml(None)
+    }
+    pub fn xml(&self,identity:Option<(u32,u32)>) -> Result<String> {
         let files = &self.manifest.files;
+        ensure!(files.iter().all(|m|m.name!=crate::permissions::WASI), "reserved host namespace");
+        let mut signed=BTreeSet::new();
+        ensure!(files.iter().all(|f|f.signed_module_id.as_ref().is_some_and(|id|signed.insert(id))), "unique signed module IDs required");
         let mut visited = BTreeSet::new();
         let mut stack = vec![0];
         while let Some(index) = stack.pop() {
@@ -119,6 +125,10 @@ impl Bundle {
                 continue;
             }
             for name in &self.imports[index] {
+                if name==crate::permissions::WASI {
+                    ensure!(index==0,"preload cannot use main VM authority");
+                    continue
+                }
                 let idx = files
                     .iter()
                     .position(|m| &m.name == name)
@@ -145,13 +155,15 @@ impl Bundle {
                 m.sha256
             );
             if i == 0 {
+                let supervision=identity.map(|(uid,gid)|format!(r#"uid="{uid}" gid="{gid}" recommendations="rights.xml" "#)).unwrap_or_default();
                 xml += &format!(
-                    r#"<vm {attr} id="guest" memory-bytes="268435456" pids="8" start-on-boot="false" restart-on-crash="false">"#
+                    r#"<vm {attr} id="guest" {supervision}memory-bytes="536870912" pids="16" start-on-boot="false" restart-on-crash="false">"#
                 );
             } else {
                 xml += &format!(r#"<library {attr} namespace="{}">"#, m.name);
             }
             for dep in &self.imports[i] {
+                if dep==crate::permissions::WASI { continue }
                 xml += &format!(r#"<requires module="{dep}"/>"#);
             }
             if i > 0 {
@@ -173,6 +185,67 @@ impl Bundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn declared_chain() -> (Bundle, Handoff) {
+        let mut b=chain();
+        b.images=vec![b"\0asm\x01\0\0\0".to_vec();3];
+        b.images[0].extend_from_slice(b"\x01\x05\x01\x60\x00\x01\x7f\x02\x26\x01\x16wasi_snapshot_preview1\x0bsched_yield\x00\x00");
+        b.imports[0].insert(crate::permissions::WASI.to_owned());
+        let mut h=crate::schema::tests::sample();
+        h.permission_requests=Some(serde_json::from_value(serde_json::json!([
+           {"schema":"wros.module-permissions.v1","module":"main","interfaces":[{"interface":"wasi","availability":"callable","operations":[{"operation":"sched_yield","resources":[]}]}]},
+           {"schema":"wros.module-permissions.v1","module":"leaf","interfaces":[]},
+           {"schema":"wros.module-permissions.v1","module":"calc","interfaces":[]}
+        ])).unwrap());
+        (b,h)
+    }
+
+    #[test]
+    fn wasm_and_target_both_constrain_grants() {
+        use crate::permissions::Decisions;
+        let (b,h)=declared_chain();
+        let deny=Decisions::review(&b,&h,&[]).unwrap();
+        assert_eq!(deny.effective(),serde_json::json!([]));
+        assert_eq!(deny.proposed().as_array().unwrap().len(),2);
+        assert!(!deny.xml().contains("allow"));
+        let allow=Decisions::review(&b,&h,&["sched_yield".into(),"random_get".into()]).unwrap();
+        assert_eq!(allow.effective(),serde_json::json!(["wasip1.grant.sched-yield","wasip1.startup.sched_yield"]));
+        let xml=b.xml(Some((24101,24101))).unwrap();
+        assert!(xml.contains("recommendations=\"rights.xml\""));
+        assert!(!xml.contains("<requires module=\"wasi_snapshot_preview1\""));
+    }
+
+    #[test]
+    fn declarations_cannot_be_omitted_reordered_or_shared() {
+        use crate::permissions::Decisions;
+        let (mut b,mut h)=declared_chain();
+        let rows=h.permission_requests.as_mut().unwrap();
+        rows.swap(1,2);
+        assert!(Decisions::review(&b,&h,&[]).is_err());
+        h.permission_requests.as_mut().unwrap().pop();
+        assert!(Decisions::review(&b,&h,&[]).is_err());
+        h.permission_requests=None;
+        assert!(Decisions::review(&b,&h,&[]).is_err());
+        b.manifest.files[2].signed_module_id=b.manifest.files[1].signed_module_id.clone();
+        assert!(b.plan().is_err());
+    }
+
+    #[test]
+    fn missing_import_unenforced_scope_and_preload_authority_are_rejected() {
+        use crate::permissions::Decisions;
+        let (mut b,mut h)=declared_chain();
+        let mut rows=serde_json::to_value(h.permission_requests.as_ref().unwrap()).unwrap();
+        rows[0]["interfaces"][0]["operations"][0]["resources"]=serde_json::json!([{"resource":"clock","unit":"calls","limit":1}]);
+        h.permission_requests=Some(serde_json::from_value(rows.clone()).unwrap());
+        assert!(Decisions::review(&b,&h,&["sched_yield".into()]).is_err());
+        rows[0]["interfaces"][0]["operations"][0]["resources"]=serde_json::json!([]);
+        rows[1]["interfaces"]=rows[0]["interfaces"].clone();
+        h.permission_requests=Some(serde_json::from_value(rows).unwrap());
+        assert!(Decisions::review(&b,&h,&[]).is_err());
+        b.images[1]=b.images[0].clone();
+        assert!(Decisions::review(&b,&h,&[]).is_err());
+    }
+
 
     fn chain() -> Bundle {
         let id = new_id().unwrap();
