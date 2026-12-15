@@ -91,13 +91,34 @@ struct RemoteManifest {
 pub struct Hub<'a> {
     pub target: &'a Target,
     client: Agent,
+    web: bool,
 }
 impl<'a> Hub<'a> {
     pub fn new(target: &'a Target) -> Result<Self> {
         Ok(Self {
             target,
+            web: false,
             client: agent(target.ca_file.as_deref())?,
         })
+    }
+    pub fn with_web(mut self, enabled: bool) -> Self {
+        self.web = enabled;
+        self
+    }
+    fn browser(
+        &self,
+        op: &str,
+        resource: &str,
+        release: &str,
+        mut input: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        input["params"]["resourceId"] = json!(resource);
+        input["params"]["releaseId"] = json!(release);
+        input["query"] = json!({"mode":"public","targetProjectId":self.target.project_id});
+        crate::web::exchange(
+            json!({"kind":"call","operation":op,"input":input,"hub":self.target.hub,
+            "download":op=="artifacts.package.range","write":op=="artifacts.package.handoff"}),
+        )
     }
     fn token(&self) -> Result<String> {
         let p = self
@@ -125,29 +146,51 @@ impl<'a> Hub<'a> {
     fn query(&self) -> String {
         format!("mode=public&targetProjectId={}", self.target.project_id)
     }
-    fn ranges(&self, package: &str, data: &mut Vec<u8>, until: usize, size: usize) -> Result<()> {
+    fn ranges(
+        &self,
+        package: &str,
+        data: &mut Vec<u8>,
+        until: usize,
+        size: usize,
+        release: &Manifest,
+    ) -> Result<()> {
         while data.len() < until {
             let lo = data.len();
             let hi = until.min(lo + CHUNK) - 1;
-            let mut r = self
-                .client
-                .get(package)
-                .header("Authorization", self.token()?)
-                .header("Accept-Encoding", "identity")
-                .header("Range", format!("bytes={lo}-{hi}"))
-                .call()?;
-            ensure!(
-                r.status() == 206
-                    && r.headers()
-                        .get("content-range")
-                        .is_some_and(|v| v == format!("bytes {lo}-{hi}/{size}").as_str()),
-                "unexpected Hub range"
-            );
-            let chunk = r
-                .body_mut()
-                .with_config()
-                .limit((hi + 1 - lo) as u64)
-                .read_to_vec()?;
+            let range = format!("bytes={lo}-{hi}");
+            let expected = format!("bytes {lo}-{hi}/{size}");
+            let chunk = if self.web {
+                let reply = self.browser(
+                    "artifacts.package.range",
+                    &release.resource_id,
+                    &release.release_id,
+                    json!({"headers":{"range":range}}),
+                )?;
+                ensure!(
+                    reply["status"] == 206 && reply["headers"]["content-range"] == expected,
+                    "unexpected Hub range"
+                );
+                crate::web::binary(&reply)?
+            } else {
+                let mut r = self
+                    .client
+                    .get(package)
+                    .header("Authorization", self.token()?)
+                    .header("Accept-Encoding", "identity")
+                    .header("Range", range)
+                    .call()?;
+                ensure!(
+                    r.status() == 206
+                        && r.headers()
+                            .get("content-range")
+                            .is_some_and(|v| v == expected.as_str()),
+                    "unexpected Hub range"
+                );
+                r.body_mut()
+                    .with_config()
+                    .limit((hi + 1 - lo) as u64)
+                    .read_to_vec()?
+            };
             ensure!(chunk.len() == hi + 1 - lo, "short Hub range");
             data.extend_from_slice(&chunk);
             eprintln!("Hub bytes {lo}-{hi}/{size}");
@@ -163,18 +206,29 @@ impl<'a> Hub<'a> {
     ) -> Result<Vec<u8>> {
         let base = self.base(resource, release)?;
         let query = self.query();
-        let mut res = self
-            .client
-            .get(format!("{base}/manifest?{query}"))
-            .header("Authorization", self.token()?)
-            .call()?;
-        ensure!(res.status() == 200, "unexpected manifest response");
-        let m: RemoteManifest = serde_json::from_slice(
-            &res.body_mut()
-                .with_config()
-                .limit(1024 * 1024)
-                .read_to_vec()?,
-        )?;
+        let m: RemoteManifest = if self.web {
+            let reply = self.browser(
+                "artifacts.package.manifest",
+                resource,
+                release,
+                json!({"headers":{}}),
+            )?;
+            ensure!(reply["status"] == 200, "unexpected manifest response");
+            serde_json::from_value(reply["body"].clone())?
+        } else {
+            let mut res = self
+                .client
+                .get(format!("{base}/manifest?{query}"))
+                .header("Authorization", self.token()?)
+                .call()?;
+            ensure!(res.status() == 200, "unexpected manifest response");
+            serde_json::from_slice(
+                &res.body_mut()
+                    .with_config()
+                    .limit(1024 * 1024)
+                    .read_to_vec()?,
+            )?
+        };
         ensure!(
             m.version == 1
                 && m.format == "tar"
@@ -206,7 +260,7 @@ impl<'a> Hub<'a> {
             // External objects never share a client, CA override or Authorization with the Hub.
             let external = agent(None)?;
             for part in sources.parts {
-                self.ranges(&package, &mut data, part.offset, m.bytes)?;
+                self.ranges(&package, &mut data, part.offset, m.bytes, &manifest)?;
                 let mut r = external
                     .get(&part.url)
                     .header("Accept-Encoding", "identity")
@@ -225,7 +279,7 @@ impl<'a> Hub<'a> {
                 data.extend_from_slice(&bytes);
             }
         }
-        self.ranges(&package, &mut data, m.bytes, m.bytes)?;
+        self.ranges(&package, &mut data, m.bytes, m.bytes, &manifest)?;
         ensure!(hash(&data) == m.sha256, "assembled release digest mismatch");
         ensure!(
             Bundle::parse(&data, expected)?.manifest == manifest,
@@ -239,19 +293,29 @@ impl<'a> Hub<'a> {
         let deployment = new_id()?;
         let attempt = new_id()?;
         let body = json!({"deploymentId":deployment,"targetId":self.target.target_id,"bundleDigest":format!("sha256:{}",b.sha256)});
-        let mut res = self
-            .client
-            .put(format!("{base}/attempts/{attempt}?{}", self.query()))
-            .header("Authorization", self.token()?)
-            .header("Content-Type", "application/json")
-            .send(serde_json::to_vec(&body)?)?;
-        ensure!(res.status() == 200, "unexpected handoff response");
         #[derive(Deserialize)]
         struct View {
             handoff: Handoff,
         }
-        let View { handoff: h } =
-            serde_json::from_slice(&res.body_mut().with_config().limit(262144).read_to_vec()?)?;
+        let View { handoff: h } = if self.web {
+            let reply = self.browser(
+                "artifacts.package.handoff",
+                &b.manifest.resource_id,
+                &b.manifest.release_id,
+                json!({"params":{"attemptId":attempt},"body":body}),
+            )?;
+            ensure!(reply["status"] == 200, "unexpected handoff response");
+            serde_json::from_value(reply["body"].clone())?
+        } else {
+            let mut res = self
+                .client
+                .put(format!("{base}/attempts/{attempt}?{}", self.query()))
+                .header("Authorization", self.token()?)
+                .header("Content-Type", "application/json")
+                .send(serde_json::to_vec(&body)?)?;
+            ensure!(res.status() == 200, "unexpected handoff response");
+            serde_json::from_slice(&res.body_mut().with_config().limit(262144).read_to_vec()?)?
+        };
         h.check(time::OffsetDateTime::now_utc())?;
         self.target.bind(&h)?;
         b.manifest.bind(&h)?;

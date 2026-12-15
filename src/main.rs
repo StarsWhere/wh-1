@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
+mod agent;
 mod bundle;
 mod deploy;
 mod journal;
 mod network;
 mod schema;
 mod target;
+mod web;
 
 use anyhow::{Result, ensure};
 use bundle::Bundle;
@@ -25,6 +27,13 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Authorize, inspect or disconnect a browser session.
+    #[command(subcommand)]
+    Auth(web::Auth),
+    /// List, describe and call registered ROS Hub browser operations.
+    Api(web::Api),
+    /// Show your ROS Hub identity.
+    Whoami,
     /// Create a private Ed25519 PKCS#8 key and print its public SPKI PEM.
     Keygen { key: PathBuf },
     /// Inspect the internal file digests and imports, without executing anything.
@@ -39,6 +48,9 @@ enum Action {
         /// Trusted, local HTTPS source lock for external byte ranges.
         #[arg(long)]
         sources: Option<PathBuf>,
+        /// Use the paired browser instead of a token file; confirm the handoff there.
+        #[arg(long)]
+        web: bool,
     },
     /// Stage and verify a deployment, display the plan and its approval digest.
     Plan(Package),
@@ -62,6 +74,9 @@ struct Package {
     /// Trusted local lock for sourcing external byte ranges during downloads.
     #[arg(long, conflicts_with = "archive")]
     sources: Option<PathBuf>,
+    /// Download through the paired browser instead of a token file.
+    #[arg(long, conflicts_with = "archive")]
+    web: bool,
 }
 
 fn execute(p: Package, plan: bool, approval: Option<&str>) -> Result<()> {
@@ -69,7 +84,7 @@ fn execute(p: Package, plan: bool, approval: Option<&str>) -> Result<()> {
     let h: Handoff = serde_json::from_slice(&read(&p.handoff, 65536)?)?;
     h.check(time::OffsetDateTime::now_utc())?;
     t.bind(&h)?;
-    let hub = Hub::new(&t)?;
+    let hub = Hub::new(&t)?.with_web(p.web);
     let data = match p.archive {
         Some(path) => read(&path, MAX_ARCHIVE)?,
         None => hub.download(
@@ -83,9 +98,23 @@ fn execute(p: Package, plan: bool, approval: Option<&str>) -> Result<()> {
     drop(data);
     deploy::run(&hub, &h, &bundle, plan, approval)
 }
-fn pull(t: Target, resource: &str, release: &str, out: &Path, lock: Option<&Path>) -> Result<()> {
+fn pull(
+    t: Target,
+    resource: &str,
+    release: &str,
+    out: &Path,
+    lock: Option<&Path>,
+    web: bool,
+) -> Result<()> {
     ensure!(!out.try_exists()?, "output must be a new directory");
-    let hub = Hub::new(&t)?;
+    if web {
+        let session = web::exchange(serde_json::json!({"kind":"status","hub":t.hub}))?;
+        ensure!(
+            session["body"]["write"] == true,
+            "pull requires an approved handoff; connect with write requests enabled"
+        );
+    }
+    let hub = Hub::new(&t)?.with_web(web);
     let archive = hub.download(resource, release, lock, None)?;
     let b = Bundle::parse(&archive, None)?;
     let _ = b.plan()?;
@@ -114,6 +143,9 @@ fn pull(t: Target, resource: &str, release: &str, out: &Path, lock: Option<&Path
 }
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Action::Auth(cmd) => web::auth(cmd),
+        Action::Api(cmd) => web::api(cmd),
+        Action::Whoami => web::whoami(),
         Action::Keygen { key } => target::keygen(&key),
         Action::Inspect { archive } => {
             let b = Bundle::parse(&read(&archive, MAX_ARCHIVE)?, None)?;
@@ -127,12 +159,14 @@ fn main() -> Result<()> {
             release,
             output,
             sources,
+            web,
         } => pull(
             Target::load(&target)?,
             &resource,
             &release,
             &output,
             sources.as_deref(),
+            web,
         ),
         Action::Plan(p) => execute(p, true, None),
         Action::Deploy { package, approve } => execute(package, false, approve.as_deref()),

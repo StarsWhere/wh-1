@@ -1,6 +1,6 @@
 # wh
 
-ROS Hub 的 Rust 命令行客户端。下载指定版本的 Wasm ROS 应用，检查主模块和预加载库，调用本地 WROS 工具链验证签名，在用户确认后运行一次，并向 Hub 发送带签名的执行回执。
+ROS Hub 的 Rust 命令行客户端。通过网页登录，按账号权限查询和管理资源。下载指定版本的 Wasm ROS 应用，检查主模块和预加载库，调用本地 WROS 工具链验证签名，在用户确认后运行一次，并向 Hub 发送带签名的执行回执。
 
 当前版本面向 Linux。发布包包含 `wh` 和本文档。部署还需要本机已配置的 `wros-deployer`、`uwvm2-ros`、`wasm-cosign`、相应策略和 Hub 注册目标。
 
@@ -10,9 +10,9 @@ ROS Hub 的 Rust 命令行客户端。下载指定版本的 Wasm ROS 应用，�
 
 ```sh
 sha256sum -c SHA256SUMS
-tar -xzf wh-v0.3.0-linux-x86_64.tar.gz
-./wh-v0.3.0-linux-x86_64/wh --version
-install -Dm755 wh-v0.3.0-linux-x86_64/wh "$HOME/.local/bin/wh"
+tar -xzf wh-v0.4.0-linux-x86_64.tar.gz
+./wh-v0.4.0-linux-x86_64/wh --version
+install -Dm755 wh-v0.4.0-linux-x86_64/wh "$HOME/.local/bin/wh"
 ```
 
 也可从仓库根目录构建。使用支持 Rust 2024 的工具链，开发环境为 Rust 1.98。
@@ -22,6 +22,56 @@ cargo test --locked
 cargo build --release --locked
 ./target/release/wh --help
 ```
+
+## 通过网页登录
+
+需要支持 wh 配对的 ROS Hub 网页版、同一台 Linux 电脑上的浏览器和有效的 HTTPS 站点。下方域名替换为实际 Hub 地址，只填协议、主机和可选端口。
+
+```sh
+wh auth login --hub https://hub.example.org
+wh auth status
+wh whoami
+wh api list
+wh api list identity.
+wh api describe identity.organizations.list
+printf '%s\n' '{"query":{"limit":10}}' | wh api identity.organizations.list --input -
+```
+
+1. 在浏览器确认站点与账号，按网站原有流程登录。仅在自己发起连接时输入终端里的 12 位配对码。配对码 5 分钟内有效。加 `--no-open` 手动打开链接，加 `--foreground` 让连接进程留在当前终端。
+2. 默认允许读取该账号能访问的数据，包括私有项目。勾选「允许请求写入」后仍需在网站逐笔确认。请保留授权页和它打开的本机连接窗口。连接持续至多 1 小时，空闲 15 分钟断开。
+3. 当前浏览器持有登录凭据。wh 只通过本机回环地址配对，随后使用私有目录内的 Unix 套接字。请仅在可信的本机用户环境中授权，同一系统用户运行的其他程序也能向套接字提出请求。不要共享授权链接、配对码、终端记录或私有响应文件。
+
+### 调用网页操作
+
+`wh api list` 显示网页声明的操作。是否启用取决于具体站点，数据访问与变更由服务器按账号、工作空间和项目权限判定。登录回调、凭据管理页面、机器专用接口和内部接口不提供通用调用。网页有配对页才能使用这一功能。
+
+`wh api describe 操作名` 显示请求结构、写入标记、二次验证范围和二进制传输要求。JSON 文件只包含该接口需要的 `params`、`query`、`headers` 和 `body`。按共享契约填写业务请求头，浏览器负责登录凭据和 CSRF 校验。要求 `x-hub-operation-id` 的操作可传入自己的 UUID，省略时网页生成。
+
+```sh
+wh api identity.preferences.get -o preferences.json
+wh api describe identity.preferences.update
+wh api identity.preferences.update --input change.json --write
+wh auth reauth --scope project-access --id "$PROJECT_ID"
+```
+
+上例的 `change.json` 使用 `{"body":{"expectedRevision":...,"preferences":{...}}}` 结构，填写读取到的版本和修改后的完整偏好。敏感操作按实际要求先完成二次验证，在授权页确认对应范围并打开身份服务。可选范围为 `account-security`、`project-access`、`organization-governance`、`workspace-governance` 和 `platform-operations`。项目、组织、工作空间均需对应的 `--id`。
+
+- 写入加 `--write`。使用 `--input -` 从标准输入传入 JSON。二进制上传使用 `--file 路径` 代替 `body`，二进制下载使用 `-o 新文件`。单次请求和响应各限 32 MiB，包含编码开销的本机消息限 48 MiB。
+- 涉及新令牌、临时密码等一次性值的操作，结果仅在授权页展示。切勿在命令参数或 JSON 里提供网页登录密码、Cookie 或 CSRF 值。
+- 一次处理一个命令。连接中断时，已提交的操作仍可能完成。请根据操作 ID 或网页记录核实结果，再决定是否重试。
+- `wh auth logout` 只断开 wh，也可以取消正在等待的配对或确认。`wh auth logout --web` 需要写入授权，确认后会同时发起网页登录退出。
+
+### 用网页登录下载
+
+在下方目标配置中省略 `tokenFile`，并确保 `hub` 等于授权的站点。下载并申请交接单需要允许写入，在网页确认目标和摘要。
+
+```sh
+wh pull target.json "$RESOURCE_ID" "$RELEASE_ID" --web -o ./run-web
+wh plan target.json ./run-web/handoff.json ./run-web/release.tar
+wh deploy target.json ./run-web/handoff.json ./run-web/release.tar
+```
+
+已有交接单且尚未下载归档时，`plan` 和 `deploy` 也支持 `--web`，此时省略归档路径。本机执行仍需要目标密钥、可信工具链、签名、策略检查和独立的部署确认。
 
 ## 查看已下载的包
 
@@ -42,7 +92,7 @@ wh inspect release.tar
    wh keygen target.pem > target-public.pem
    ```
 
-2. 在 ROS Hub 的消费项目中，用公钥、目标 ID 和策略摘要注册并启用目标。保留私钥在本机。下载需要该项目的短期服务账号令牌，操作范围为 `artifacts.package.manifest`、`artifacts.package.range`、`artifacts.package.handoff` 和 `artifacts.package.deployment`。将纯令牌放在 `tokenFile`，不要加 `Bearer` 前缀。
+2. 在 ROS Hub 的消费项目中，用公钥、目标 ID 和策略摘要注册并启用目标。保留私钥在本机。不用 `--web` 下载时需要该项目的短期服务账号令牌，操作范围为 `artifacts.package.manifest`、`artifacts.package.range`、`artifacts.package.handoff` 和 `artifacts.package.deployment`。将纯令牌放在 `tokenFile`，不要加 `Bearer` 前缀。
 3. 仅使用自己信任的工具和策略，按下方结构写入 `target.json`。替换所有示例路径、UUID、域名和摘要。摘要为 64 位小写十六进制，只有 `policyDigest` 带 `sha256:` 前缀。若使用内部 CA，将 `caFile` 设为该 CA 的 PEM 绝对路径。
 4. 配置、令牌、私钥的权限设为 `0600`，已有的状态目录设为 `0700`。工具文件不能允许组或其他人写入。保护配置及其父目录，配置指定了本机执行的程序。
 

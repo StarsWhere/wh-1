@@ -1,0 +1,483 @@
+//! A short-lived, local transport. The signed-in Hub page owns all HTTP credentials.
+use crate::schema::{hash, new_id, uuid};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
+    path::PathBuf,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use tungstenite::{
+    Message, WebSocket,
+    handshake::server::{ErrorResponse, Request, Response},
+    protocol::WebSocketConfig,
+};
+
+const LIMIT: usize = 48 * 1024 * 1024;
+const PAIR: Duration = Duration::from_secs(300);
+const SESSION: Duration = Duration::from_secs(3600);
+const IDLE: Duration = Duration::from_secs(900);
+const COMMAND: Duration = Duration::from_secs(300);
+fn directory() -> Result<PathBuf> {
+    let dir = if let Some(p) = std::env::var_os("WH_RUNTIME_DIR") {
+        PathBuf::from(p)
+    } else if let Some(p) = std::env::var_os("XDG_RUNTIME_DIR") {
+        PathBuf::from(p).join("wh")
+    } else {
+        PathBuf::from(std::env::var_os("HOME").context("no runtime directory")?)
+            .join(".local/state/wh-agent")
+    };
+    ensure!(dir.is_absolute(), "expected an absolute runtime directory");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&dir)?;
+    let m = fs::symlink_metadata(&dir)?;
+    ensure!(
+        m.is_dir() && m.mode() & 0o077 == 0 && m.uid() == fs::metadata("/proc/self")?.uid(),
+        "wh runtime directory must be private (0700)"
+    );
+    Ok(dir)
+}
+fn local_path() -> Result<PathBuf> {
+    Ok(directory()?.join("client.sock"))
+}
+struct Bound {
+    listener: UnixListener,
+    path: PathBuf,
+    _lock: File,
+}
+impl Drop for Bound {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+impl Bound {
+    fn open() -> Result<Self> {
+        let dir = directory()?;
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("agent.lock"))?;
+        lock.try_lock().context(
+            "wh is already connecting or signed in; use wh auth status or wh auth logout",
+        )?;
+        let path = dir.join("client.sock");
+        if let Ok(meta) = path.symlink_metadata() {
+            ensure!(meta.file_type().is_socket(), "unexpected wh socket file");
+            fs::remove_file(&path)?;
+        }
+        let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            path,
+            _lock: lock,
+        })
+    }
+}
+fn recv(s: &mut UnixStream) -> Result<Value> {
+    let mut len = [0; 4];
+    s.read_exact(&mut len)?;
+    let n = u32::from_be_bytes(len) as usize;
+    ensure!((1..=LIMIT).contains(&n), "invalid local message length");
+    let mut bytes = vec![0; n];
+    s.read_exact(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn send(s: &mut UnixStream, data: &Value) -> Result<()> {
+    let b = serde_json::to_vec(data)?;
+    ensure!(b.len() <= LIMIT, "local message too large");
+    s.write_all(&(b.len() as u32).to_be_bytes())?;
+    s.write_all(&b)?;
+    Ok(())
+}
+pub fn request(mut message: Value) -> Result<Value> {
+    let mut s = UnixStream::connect(local_path()?)
+        .context("no browser connection; run wh auth login --hub https://your-hub")?;
+    s.set_read_timeout(Some(COMMAND + Duration::from_secs(15)))?;
+    s.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let id = new_id()?;
+    message["id"] = json!(id);
+    send(&mut s, &message)?;
+    let reply = recv(&mut s)
+        .context("browser disconnected; check the operation in ROS Hub before retrying a write")?;
+    ensure!(reply["id"] == id, "invalid response ID");
+    Ok(reply)
+}
+fn safe_origin(hub: &str) -> Result<()> {
+    let url = url::Url::parse(hub)?;
+    ensure!(
+        url.scheme() == "https" && url.origin().ascii_serialization() == hub,
+        "use a canonical HTTPS origin without path or trailing slash"
+    );
+    Ok(())
+}
+fn resource(path: &str, hub: &str) -> Option<(&'static str, String)> {
+    Some(match path {
+        "/" => (
+            "text/html; charset=utf-8",
+            include_str!("relay.html").into(),
+        ),
+        "/relay.js" => (
+            "text/javascript; charset=utf-8",
+            format!(
+                "const hubOrigin = {};\n{}",
+                serde_json::to_string(hub).ok()?,
+                include_str!("relay.js")
+            ),
+        ),
+        "/relay.css" => ("text/css", include_str!("relay.css").into()),
+        _ => return None,
+    })
+}
+fn http(mut tcp: TcpStream, host: &str, hub: &str) -> Result<()> {
+    let mut buf = Vec::new();
+    let mut stream = BufReader::new((&tcp).take(16384));
+    while stream.read_until(b'\n', &mut buf)? != 0 && !buf.ends_with(b"\r\n\r\n") {}
+    let req = std::str::from_utf8(&buf)?;
+    let mut lines = req.lines();
+    let mut path = lines.next().unwrap_or("").split_whitespace();
+    ensure!(path.next() == Some("GET"), "expected GET");
+    let (mime, body) = resource(path.next().unwrap_or(""), hub).context("unknown path")?;
+    let hosts: Vec<_> = lines
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.trim())
+        .collect();
+    ensure!(
+        hosts == [host] && req.ends_with("\r\n\r\n"),
+        "unexpected host"
+    );
+    write!(
+        tcp,
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src ws://{host}; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n{body}",
+        body.len()
+    )?;
+    Ok(())
+}
+fn exact_origin(req: &Request, host: &str) -> bool {
+    let unique = |key: &str, want: &str| {
+        let mut h = req.headers().get_all(key).iter();
+        h.next().is_some_and(|v| v == want) && h.next().is_none()
+    };
+    req.uri().to_string() == "/v1"
+        && unique("host", host)
+        && unique("origin", &format!("http://{host}"))
+}
+fn accept_client(
+    tcp: TcpStream,
+    host: &str,
+    hub: &str,
+    code: &str,
+) -> Result<(WebSocket<TcpStream>, String)> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(LIMIT))
+        .max_frame_size(Some(LIMIT));
+    let mut ws = tungstenite::accept_hdr_with_config(
+        tcp,
+        |req: &Request, res: Response| {
+            if exact_origin(req, host) {
+                Ok(res)
+            } else {
+                let mut err = ErrorResponse::new(None);
+                *err.status_mut() = tungstenite::http::StatusCode::FORBIDDEN;
+                Err(err)
+            }
+        },
+        Some(config),
+    )
+    .map_err(|_| anyhow::anyhow!("invalid browser handshake"))?;
+    let msg = ws.read()?;
+    ensure!(msg.is_text() && msg.len() < 2048, "invalid pairing");
+    let v: Value = serde_json::from_str(msg.to_text()?)?;
+    let who = v["principal"].as_str().context("missing identity")?;
+    uuid(who)?;
+    let proof = v["code"].as_str().unwrap_or("");
+    ensure!(
+        v["kind"] == "authorize"
+            && v["origin"] == hub
+            && bool::from(code.as_bytes().ct_eq(proof.as_bytes())),
+        "pairing failed"
+    );
+    Ok((ws, who.into()))
+}
+// A second command cannot queue a write to run under a later account.
+// Logout is also available during pairing and while a dialog is open.
+fn interrupted(bound: &Bound) -> Result<bool> {
+    let mut stream = match bound.listener.accept() {
+        Ok((s, _)) => s,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let req = recv(&mut stream)?;
+    let id = req["id"].as_str().context("invalid request ID")?;
+    uuid(id)?;
+    if req["kind"] == "logout" {
+        send(
+            &mut stream,
+            &json!({"id":id,"status":200,"body":{"connected":false}}),
+        )?;
+        return Ok(true);
+    }
+    send(
+        &mut stream,
+        &json!({"id":id,"status":409,"error":"pairing or another command is pending"}),
+    )?;
+    Ok(false)
+}
+
+fn pair(
+    bound: &Bound,
+    listener: TcpListener,
+    hub: &str,
+    code: &str,
+) -> Result<(WebSocket<TcpStream>, String)> {
+    let host = listener.local_addr()?.to_string();
+    listener.set_nonblocking(true)?;
+    let end = Instant::now() + PAIR;
+    let mut failures = 0;
+    while Instant::now() < end && failures < 5 {
+        ensure!(!interrupted(bound)?, "pairing cancelled");
+        match listener.accept() {
+            Ok((tcp, _)) => {
+                tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+                tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
+                let mut buf = [0; 8];
+                if tcp.peek(&mut buf).ok() == Some(buf.len()) && &buf == b"GET /v1 " {
+                    if let Ok(ok) = accept_client(tcp, &host, hub, code) {
+                        return Ok(ok);
+                    }
+                    failures += 1;
+                } else {
+                    let _ = http(tcp, &host, hub);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(30))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("browser approval expired or was refused")
+}
+fn send_ws(ws: &mut WebSocket<TcpStream>, v: Value) -> Result<()> {
+    let raw = serde_json::to_string(&v)?;
+    ensure!(raw.len() <= LIMIT, "message too large");
+    ws.send(Message::Text(raw.into()))?;
+    Ok(())
+}
+fn serve_client(
+    bound: &Bound,
+    mut client: UnixStream,
+    ws: &mut WebSocket<TcpStream>,
+    hub: &str,
+    who: &str,
+    end: Instant,
+) -> Result<bool> {
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    client.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let req = recv(&mut client)?;
+    let id = req["id"].as_str().context("invalid request ID")?;
+    uuid(id)?;
+    if req["kind"] == "logout" {
+        send(
+            &mut client,
+            &json!({"id":id,"status":200,"body":{"connected":false}}),
+        )?;
+        return Ok(false);
+    }
+    if req["hub"].as_str().is_some_and(|expected| expected != hub) {
+        send(
+            &mut client,
+            &json!({"id":id,"status":400,"error":"target origin differs from the connected Hub"}),
+        )?;
+        return Ok(true);
+    }
+    let deadline = end.min(Instant::now() + COMMAND);
+    send_ws(ws, req.clone())?;
+    // Cancel outstanding consent on terminal exit or explicit logout.
+    client.set_nonblocking(true)?;
+    ws.get_mut().set_nonblocking(true)?;
+    loop {
+        if Instant::now() >= deadline || interrupted(bound)? {
+            return Ok(false);
+        }
+        match client.read(&mut [0u8; 1]) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+            _ => return Ok(false),
+        }
+        match ws.get_ref().peek(&mut [0; 1]) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(30))
+            }
+            Ok(0) => return Ok(false),
+            Ok(_) => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    client.set_nonblocking(false)?;
+    ws.get_mut().set_nonblocking(false)?;
+    ws.get_mut()
+        .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+    let msg = ws.read()?;
+    ensure!(msg.is_text(), "browser disconnected");
+    let mut result: Value = serde_json::from_str(msg.to_text()?)?;
+    ensure!(
+        result["id"] == id && result["principal"] == who,
+        "browser identity changed"
+    );
+    result["hub"] = json!(hub);
+    if req["kind"] == "status" {
+        result["remainingSeconds"] = json!(end.saturating_duration_since(Instant::now()).as_secs());
+        result["idleTimeoutSeconds"] = json!(IDLE.as_secs());
+    }
+    let active = result["disconnect"] != true;
+    send(&mut client, &result)?;
+    Ok(active)
+}
+fn run(bound: Bound, mut ws: WebSocket<TcpStream>, hub: &str, principal: &str) -> Result<()> {
+    let now = Instant::now();
+    let end = now + SESSION;
+    let mut last = now;
+    ws.get_mut()
+        .set_write_timeout(Some(Duration::from_secs(10)))?;
+    send_ws(
+        &mut ws,
+        json!({"kind":"connected","lifetime":SESSION.as_secs(),"idle":IDLE.as_secs()}),
+    )?;
+    println!("Connected to {hub} as {principal}");
+    io::stdout().flush()?;
+    while Instant::now() < end && last.elapsed() < IDLE {
+        match bound.listener.accept() {
+            Ok((client, _)) => {
+                if !serve_client(&bound, client, &mut ws, hub, principal, end)? {
+                    break;
+                }
+                last = Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                ws.get_ref().set_nonblocking(true)?;
+                let idle = matches!(ws.get_ref().peek(&mut [0;1]),Err(ref e) if e.kind()==io::ErrorKind::WouldBlock);
+                ws.get_ref().set_nonblocking(false)?;
+                if !idle {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let _ = ws.close(None);
+    Ok(())
+}
+fn serve(hub: &str, open: bool) -> Result<()> {
+    safe_origin(hub)?;
+    let bound = Bound::open()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    let mut random = [0u8; 12];
+    getrandom::fill(&mut random).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let code: String = random
+        .iter()
+        .map(|v| b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[(v % 32) as usize] as char)
+        .collect();
+    let challenge = hash(format!("wh-v1\n{hub}\n{port}\n{code}").as_bytes());
+    let url = format!("{hub}/auth/login#wh={port}.{challenge}");
+    println!("Open {url}\nPairing code: {code}");
+    io::stdout().flush()?;
+    if open {
+        let _ = Command::new("xdg-open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    let (ws, who) = pair(&bound, listener, hub, &code)?;
+    run(bound, ws, hub, &who)
+}
+pub fn login(hub: &str, no_open: bool, foreground: bool) -> Result<()> {
+    safe_origin(hub)?;
+    if foreground {
+        return serve(hub, !no_open);
+    }
+    let mut broker = Command::new(std::env::current_exe()?);
+    broker.args(["auth", "login", "--foreground", "--hub", hub]);
+    if no_open {
+        broker.arg("--no-open");
+    }
+    let mut child = broker
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    for i in 0..3 {
+        let mut line = String::new();
+        if output.read_line(&mut line)? == 0 {
+            let _ = child.wait();
+            bail!(
+                "connection failed or already open; check wh auth status or retry with --foreground"
+            );
+        }
+        if i < 2 {
+            eprint!("{line}");
+        } else {
+            print!("{line}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_exact_loopback_origin() {
+        let req = |host: &str, origin: &str, path: &str| {
+            Request::builder()
+                .uri(path)
+                .header("host", host)
+                .header("origin", origin)
+                .body(())
+                .unwrap()
+        };
+        let host = "127.0.0.1:18888";
+        let origin = "http://127.0.0.1:18888";
+        assert!(exact_origin(&req(host, origin, "/v1"), host));
+        assert!(!exact_origin(
+            &req(host, "https://other.example", "/v1"),
+            host
+        ));
+        assert!(!exact_origin(&req("localhost", origin, "/v1"), host));
+        assert!(!exact_origin(&req(host, origin, "/v1?other"), host));
+    }
+    #[test]
+    fn login_requires_https_and_canonical_origin() {
+        assert!(safe_origin("https://hub.example").is_ok());
+        for origin in [
+            "http://hub.example",
+            "https://u@hub.example",
+            "https://hub.example/login",
+            "https://hub.example/#fragment",
+        ] {
+            assert!(safe_origin(origin).is_err())
+        }
+    }
+}

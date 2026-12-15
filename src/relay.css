@@ -1,0 +1,41 @@
+html {
+  background: #0d1117;
+  color: #f0f6fc;
+  font:
+    15px/1.6 system-ui,
+    sans-serif;
+  color-scheme: dark;
+}
+main {
+  padding: 28px;
+  max-width: 400px;
+  margin: auto;
+}
+svg {
+  color: #58a6ff;
+}
+h1 {
+  font-size: 21px;
+  margin: 12px 0;
+}
+p {
+  margin: 0 0 12px;
+}
+small {
+  display: block;
+  color: #a4afbc;
+  overflow-wrap: anywhere;
+}
+button {
+  border-radius: 6px;
+  background: #212830;
+  border: 1px solid #444c56;
+  color: inherit;
+  padding: 8px 16px;
+  cursor: pointer;
+  font: inherit;
+  margin-top: 24px;
+}
+button:hover {
+  background: #30363d;
+}
